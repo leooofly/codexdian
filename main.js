@@ -14135,7 +14135,8 @@ async function fetchModelsFromCodexCli(cliPath, options) {
   }
   const timeoutMs = Math.max(1e3, (_a3 = options == null ? void 0 : options.timeoutMs) != null ? _a3 : 8e3);
   return await new Promise((resolve5) => {
-    const child = (0, import_child_process.spawn)(cliPath, ["app-server", "--listen", "stdio://"], {
+    const spawnSpec = buildCodexSpawnSpec(cliPath, ["app-server", "--listen", "stdio://"], options == null ? void 0 : options.env?.PATH);
+    const child = (0, import_child_process.spawn)(spawnSpec.command, spawnSpec.args, {
       cwd: (options == null ? void 0 : options.cwd) || process.cwd(),
       env: options == null ? void 0 : options.env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -39802,6 +39803,22 @@ function buildCodexArgs(options) {
   args.push(options.prompt);
   return args;
 }
+function buildCodexSpawnSpec(cliPath, args, pathValue) {
+  if (cliPathRequiresNode(cliPath)) {
+    const nodePath = findNodeExecutable(pathValue);
+    if (!nodePath) {
+      throw new Error("Codex CLI script requires Node.js, but Node was not found on PATH.");
+    }
+    return {
+      command: nodePath,
+      args: [cliPath, ...args]
+    };
+  }
+  return {
+    command: cliPath,
+    args
+  };
+}
 function parseCodexEvent(line) {
   const trimmed = line.trim();
   if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
@@ -39827,7 +39844,8 @@ function summarizeError(stderrText) {
 async function runCodexExec(options) {
   return new Promise((resolve5, reject) => {
     const args = buildCodexArgs(options);
-    const child = (0, import_child_process2.spawn)(options.cliPath, args, {
+    const spawnSpec = buildCodexSpawnSpec(options.cliPath, args, options == null ? void 0 : options.env?.PATH);
+    const child = (0, import_child_process2.spawn)(spawnSpec.command, spawnSpec.args, {
       cwd: options.cwd,
       env: options.env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -41437,7 +41455,7 @@ var settings2 = {
   cliPath: {
     name: "Codex CLI path",
     desc: "Custom path to Codex CLI. Leave empty for auto-detection.",
-    descWindows: "Use codex.exe for native installer or codex for package-manager installs.",
+    descWindows: "Use codex.exe for native installer. For npm/pnpm/yarn installs, use the codex.js path (not codex.cmd).",
     descUnix: 'Paste the output of "which codex".',
     validation: {
       notExist: "Path does not exist",
@@ -43530,7 +43548,7 @@ var settings9 = {
   cliPath: {
     name: "Codex CLI \u8DEF\u5F84",
     desc: "Codex CLI \u7684\u81EA\u5B9A\u4E49\u8DEF\u5F84\u3002\u7559\u7A7A\u4F7F\u7528\u81EA\u52A8\u68C0\u6D4B\u3002",
-    descWindows: "\u539F\u751F\u5B89\u88C5\u53EF\u4F7F\u7528 codex.exe\uFF0C\u5305\u7BA1\u7406\u5668\u5B89\u88C5\u901A\u5E38\u4F7F\u7528 codex\u3002",
+    descWindows: "\u5BF9\u4E8E\u539F\u751F\u5B89\u88C5\u7A0B\u5E8F\uFF0C\u4F7F\u7528 codex.exe\u3002\u5BF9\u4E8E npm/pnpm/yarn \u6216\u5176\u4ED6\u5305\u7BA1\u7406\u5668\u5B89\u88C5\uFF0C\u4F7F\u7528 codex.js \u8DEF\u5F84\uFF08\u4E0D\u662F codex.cmd\uFF09\u3002",
     descUnix: '\u7C98\u8D34 "which codex" \u7684\u8F93\u51FA\u3002',
     validation: {
       notExist: "\u8DEF\u5F84\u4E0D\u5B58\u5728",
@@ -60756,7 +60774,34 @@ function isExistingFile(filePath) {
 }
 function isCodexExecutablePath(filePath) {
   const fileName = path10.basename(filePath).toLowerCase();
-  return fileName === "codex" || fileName === "codex.exe";
+  if (process.platform === "win32") {
+    return fileName === "codex.exe" || fileName === "codex.js";
+  }
+  return fileName === "codex" || fileName === "codex.js";
+}
+function resolveCodexJsNearPathEntry(entry, isWindows2) {
+  const directCandidate = path10.join(entry, "node_modules", "@openai", "codex", "bin", "codex.js");
+  if (isExistingFile(directCandidate)) {
+    return directCandidate;
+  }
+  const baseName = path10.basename(entry).toLowerCase();
+  if (baseName === "bin") {
+    const prefix = path10.dirname(entry);
+    const candidate = isWindows2 ? path10.join(prefix, "node_modules", "@openai", "codex", "bin", "codex.js") : path10.join(prefix, "lib", "node_modules", "@openai", "codex", "bin", "codex.js");
+    if (isExistingFile(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+function resolveCodexJsFromPathEntries(entries, isWindows2) {
+  for (const entry of entries) {
+    const candidate = resolveCodexJsNearPathEntry(entry, isWindows2);
+    if (candidate) {
+      return candidate;
+    }
+  }
+  return null;
 }
 function dedupePaths(entries) {
   const seen = /* @__PURE__ */ new Set();
@@ -60772,12 +60817,24 @@ function dedupePaths(entries) {
 }
 function findCodexInPaths(entries) {
   const isWindows2 = process.platform === "win32";
-  const candidates = isWindows2 ? ["codex.exe", "codex"] : ["codex"];
+  const candidates = isWindows2 ? ["codex.exe"] : ["codex"];
   for (const entry of entries) {
     for (const candidate of candidates) {
       const fullPath = path10.join(entry, candidate);
       if (isExistingFile(fullPath)) {
         return fullPath;
+      }
+    }
+  }
+  const codexJsCandidate = resolveCodexJsFromPathEntries(entries, isWindows2);
+  if (codexJsCandidate) {
+    return codexJsCandidate;
+  }
+  if (isWindows2) {
+    for (const entry of entries) {
+      const shellShimCandidate = path10.join(entry, "codex");
+      if (isExistingFile(shellShimCandidate)) {
+        return shellShimCandidate;
       }
     }
   }
@@ -60798,6 +60855,7 @@ function getCommonCodexPaths() {
       path10.join(homeDir, ".local", "bin", "codex.exe"),
       path10.join(homeDir, ".local", "bin", "codex"),
       path10.join(homeDir, "AppData", "Roaming", "npm", "codex.exe"),
+      path10.join(homeDir, "AppData", "Roaming", "npm", "node_modules", "@openai", "codex", "bin", "codex.js"),
       path10.join(homeDir, "AppData", "Roaming", "npm", "codex"),
       path10.join(process.env.ProgramFiles || "C:\\Program Files", "OpenAI", "Codex", "codex.exe")
     ];
@@ -60805,7 +60863,10 @@ function getCommonCodexPaths() {
   return [
     path10.join(homeDir, ".local", "bin", "codex"),
     path10.join(homeDir, ".npm-global", "bin", "codex"),
+    path10.join(homeDir, ".npm-global", "lib", "node_modules", "@openai", "codex", "bin", "codex.js"),
     path10.join(homeDir, ".volta", "bin", "codex"),
+    "/usr/local/lib/node_modules/@openai/codex/bin/codex.js",
+    "/usr/lib/node_modules/@openai/codex/bin/codex.js",
     "/opt/homebrew/bin/codex",
     "/usr/local/bin/codex",
     "/usr/bin/codex"
